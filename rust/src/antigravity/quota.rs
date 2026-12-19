@@ -107,7 +107,10 @@ fn tightest(quota: &Value, suffix: &str) -> Option<LimitSample> {
             let resets_at = bucket
                 .get("reset_time")
                 .and_then(|v| v.as_str())
-                .and_then(|s| crate::model::parse_timestamp(Some(s)));
+                .and_then(|s| crate::model::parse_timestamp(Some(s)))
+                // Untouched buckets can report Unix epoch ("1970-01-01T00:00:00Z")
+                // when no reset window has started; treat that as unset.
+                .filter(|&t| t > 0.0);
             Some(LimitSample { used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0), resets_at })
         })
         .min_by(|a, b| {
@@ -185,6 +188,7 @@ mod tests {
         assert_eq!(None, latest_quota(home));
 
         let quota = serde_json::json!({
+            "epoch-weekly":{"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
             "a-weekly":{"remaining_fraction":1,"reset_time":"2026-11-30T01:00:00Z"},
             "b-weekly":{"remaining_fraction":1,"reset_time":"2026-11-29T01:00:00Z"}
         });

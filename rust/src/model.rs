@@ -40,6 +40,8 @@ pub const WEEKLY_RESET_EMOJI: &str = "\u{1F504}"; // 🔄
 pub fn codex_model_pricing(model: &str) -> Option<(f64, f64, f64)> {
     let model = if model == "gpt-5.6" { "gpt-5.6-sol" } else { model };
     match model {
+        "gpt-6.3-astra" => Some((8.00, 0.40, 40.00)),
+        "gpt-6.2-astra" => Some((8.00, 0.40, 40.00)),
         "gpt-6-astra" => Some((10.00, 1.00, 50.00)),
         "gpt-6.2-sol" => Some((2.00, 0.10, 10.00)),
         "gpt-6.1-sol" => Some((2.00, 0.10, 10.00)),
@@ -92,17 +94,35 @@ pub fn claude_model_pricing(model: &str) -> Option<(f64, f64, f64)> {
 }
 
 /// (input, cache read, output) USD per 1M tokens, from Google's Gemini API
-/// standard (paid tier) pricing (aistudio.google.com/docs/pricing). Output
-/// includes thinking tokens. Gemini 4 caching is implicit only, so there is
-/// no separate cache-write rate. gemini-4-carbon and gemini-4-argon are left
-/// out on purpose: their rates double on 2026-12-01, and a model whose price
-/// depends on the date needs more than one row here.
+/// standard (paid tier) pricing (ai.google.dev/gemini-api/docs/pricing).
+/// Output includes thinking tokens. Gemini 4 / Helium caching is implicit only,
+/// so there is no separate cache-write rate (scheduled to become 1.25x on
+/// 2027-01-12). Antigravity records thinking-tier variants with a
+/// `-tiered-<effort>` suffix (e.g. `gemini-helium-tiered-xhigh`,
+/// `gemini-4-hydrogen-tiered-high`) which bill at the base model's rate.
+/// Note: `gemini-3.8-flash` and `gemini-3.6-flash` use their introductory rate
+/// through 2026-12-31 ($1.50 / $0.15 / $7.50 from 2027-01-01); `gemini-3.1-pro`
+/// uses the <=200K rate.
 pub fn gemini_model_pricing(model: &str) -> Option<(f64, f64, f64)> {
-    match model {
-        "gemini-4-neon" => Some((3.00, 0.15, 15.00)),
-        "gemini-4-hydrogen" => Some((1.50, 0.075, 7.50)),
+    match strip_gemini_tier_suffix(model) {
+        "gemini-4-carbon" | "gemini-carbon" | "gemini-4-argon" => Some((4.00, 0.20, 20.00)),
+        "gemini-4-neon" | "gemini-neon" => Some((3.00, 0.15, 15.00)),
+        "gemini-helium" | "gemini-4-helium" | "gemini-4-hydrogen" | "gemini-hydrogen" => {
+            Some((1.50, 0.075, 7.50))
+        }
+        "gemini-3.8-flash" | "gemini-3.6-flash" => Some((0.75, 0.075, 3.75)),
         "gemini-3.5-flash-lite" => Some((0.30, 0.03, 2.50)),
+        "gemini-3.1-pro" | "gemini-3.1-pro-preview" => Some((2.00, 0.20, 12.00)),
+        "gemini-3.1-flash-lite" | "gemini-3.1-flash-lite-preview" => Some((0.25, 0.025, 1.50)),
         _ => None,
+    }
+}
+
+/// "gemini-4-hydrogen-tiered-xhigh" -> "gemini-4-hydrogen".
+fn strip_gemini_tier_suffix(model: &str) -> &str {
+    match model.split_once("-tiered-") {
+        Some((base, _)) => base,
+        None => model,
     }
 }
 
@@ -349,12 +369,29 @@ pub fn codex_credit_spend(samples: &mut [(f64, f64)]) -> Option<f64> {
     Some((first - last + purchases).max(0.0))
 }
 
+/// Latest account-wide Codex credit balance (in credits) from the samples.
+pub fn codex_credit_balance(samples: &[(f64, f64)]) -> Option<f64> {
+    samples
+        .iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|&(_, balance)| balance.max(0.0))
+}
+
 /// " cr $57": what the 30-day credit spend actually cost, shown beside the
 /// API-equivalent figure; empty when no credit balance was reported.
 pub fn credit_spend_label(credit_spend_usd: Option<f64>) -> String {
     match credit_spend_usd {
         None => String::new(),
         Some(usd) => format!(" cr {}", estimated_cost_label(Some(usd))),
+    }
+}
+
+/// " rem $906": remaining purchased credit balance in USD, shown beside the
+/// 30-day credit spend; empty when no credit balance was reported.
+pub fn credit_balance_label(credit_balance_usd: Option<f64>) -> String {
+    match credit_balance_usd {
+        None => String::new(),
+        Some(usd) => format!(" rem {}", estimated_cost_label(Some(usd))),
     }
 }
 
@@ -599,6 +636,9 @@ pub struct ThirtyDayUsage {
     /// USD actually spent from purchased credits over the window; None when
     /// the source reports no credit balance.
     pub credit_spend_usd: Option<f64>,
+    /// Remaining purchased credit balance in USD as of the latest reading;
+    /// None when the source reports no credit balance.
+    pub credit_balance_usd: Option<f64>,
     pub sampled_at: f64,
 }
 
@@ -857,6 +897,8 @@ mod tests {
         // figure and the cost, which is exactly how the 30-day total once
         // came to understate real usage by ~48%.
         for (model, expected) in [
+            ("gpt-6.3-astra", (8.00, 0.40, 40.00)),
+            ("gpt-6.2-astra", (8.00, 0.40, 40.00)),
             ("gpt-6-astra", (10.00, 1.00, 50.00)),
             // found by the "+?" flag the day it shipped
             // cached input is half of gpt-6-sol's; the rest is the same
@@ -907,10 +949,21 @@ mod tests {
     }
 
     #[test]
+    fn codex_credit_balance_picks_latest_sample() {
+        let samples = vec![(10.0, 1_000.0), (40.0, 5_900.0), (20.0, 990.0)];
+        assert_eq!(Some(5_900.0), codex_credit_balance(&samples));
+        assert_eq!(Some(0.0), codex_credit_balance(&[(1.0, -5.0)]));
+        assert_eq!(None, codex_credit_balance(&[]));
+    }
+
+    #[test]
     fn credit_spend_label_is_shown_only_when_a_balance_was_reported() {
         assert_eq!("", credit_spend_label(None));
         assert_eq!(" cr $57", credit_spend_label(Some(1_425.0 / CODEX_CREDITS_PER_USD)));
         assert_eq!(" cr $1,250", credit_spend_label(Some(1_250.0)));
+        assert_eq!("", credit_balance_label(None));
+        assert_eq!(" rem $120", credit_balance_label(Some(3_000.0 / CODEX_CREDITS_PER_USD)));
+        assert_eq!(" rem $1,250", credit_balance_label(Some(1_250.0)));
     }
 
     #[test]
@@ -925,12 +978,36 @@ mod tests {
         // 3 input + 10M * 0.15 + 15 output
         let cost = antigravity_api_equivalent_cost(Some("gemini-4-neon"), &usage).unwrap();
         assert!((cost - (3.0 + 1.5 + 15.0)).abs() < 1e-9, "{}", cost);
+        let cost = antigravity_api_equivalent_cost(Some("gemini-neon"), &usage).unwrap();
+        assert!((cost - (3.0 + 1.5 + 15.0)).abs() < 1e-9, "{}", cost);
         let cost = antigravity_api_equivalent_cost(Some("gemini-4-hydrogen"), &usage).unwrap();
         assert!((cost - (1.5 + 0.75 + 7.5)).abs() < 1e-9, "{}", cost);
+        // Gemini Helium and tiered thinking variants bill at the base model's rate
+        let cost = antigravity_api_equivalent_cost(Some("gemini-helium"), &usage).unwrap();
+        assert!((cost - (1.5 + 0.75 + 7.5)).abs() < 1e-9, "{}", cost);
+        let cost = antigravity_api_equivalent_cost(Some("gemini-helium-tiered-xhigh"), &usage).unwrap();
+        assert!((cost - (1.5 + 0.75 + 7.5)).abs() < 1e-9, "{}", cost);
+        let cost = antigravity_api_equivalent_cost(Some("gemini-4-hydrogen-tiered-high"), &usage).unwrap();
+        assert!((cost - (1.5 + 0.75 + 7.5)).abs() < 1e-9, "{}", cost);
+        let cost = antigravity_api_equivalent_cost(Some("gemini-4-hydrogen-tiered-xhigh"), &usage).unwrap();
+        assert!((cost - (1.5 + 0.75 + 7.5)).abs() < 1e-9, "{}", cost);
+        // Gemini 4 Carbon / Argon (post-introductory standard rate)
+        let cost = antigravity_api_equivalent_cost(Some("gemini-4-carbon"), &usage).unwrap();
+        assert!((cost - (4.0 + 2.0 + 20.0)).abs() < 1e-9, "{}", cost);
+        let cost = antigravity_api_equivalent_cost(Some("gemini-carbon"), &usage).unwrap();
+        assert!((cost - (4.0 + 2.0 + 20.0)).abs() < 1e-9, "{}", cost);
+        let cost = antigravity_api_equivalent_cost(Some("gemini-4-argon"), &usage).unwrap();
+        assert!((cost - (4.0 + 2.0 + 20.0)).abs() < 1e-9, "{}", cost);
+        // Gemini 3.x models
+        assert_eq!(Some((0.75, 0.075, 3.75)), gemini_model_pricing("gemini-3.8-flash"));
+        assert_eq!(Some((0.75, 0.075, 3.75)), gemini_model_pricing("gemini-3.6-flash"));
+        assert_eq!(Some((0.30, 0.03, 2.50)), gemini_model_pricing("gemini-3.5-flash-lite"));
+        assert_eq!(Some((2.00, 0.20, 12.00)), gemini_model_pricing("gemini-3.1-pro-preview"));
+        assert_eq!(Some((0.25, 0.025, 1.50)), gemini_model_pricing("gemini-3.1-flash-lite"));
         // a Claude model run from Antigravity uses Anthropic's rates
         let cost = antigravity_api_equivalent_cost(Some("claude-opus-5-5"), &usage).unwrap();
         assert!((cost - (4.0 + 2.0 + 20.0)).abs() < 1e-9, "{}", cost);
-        assert!(antigravity_api_equivalent_cost(Some("gemini-4-carbon"), &usage).is_none());
+        assert!(antigravity_api_equivalent_cost(Some("gemini-unknown"), &usage).is_none());
         assert!(antigravity_api_equivalent_cost(None, &usage).is_none());
     }
 

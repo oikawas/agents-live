@@ -26,7 +26,7 @@ q / Esc / Ctrl-C to stop
 ## Features
 
 - **Codex and Claude Code on one screen.** Rows are grouped by session, with subagents listed as child rows under the main thread. You can also show just Claude Code or just Codex.
-- **Tracks subagents and background work.** For Claude Code, this covers `Agent` / `Task` subagents and `Bash` commands started with `run_in_background` or moved to the background after a timeout; each stays `RUN` until it finishes.
+- **Tracks subagents and running shells.** Alongside Codex, Claude Code, and Antigravity CLI subagents, running shell and command tasks (child processes under Claude Code and Antigravity CLI, and Codex's `command_sessions`) are shown as `RUN` child rows until they exit.
 - **Remaining weekly and 5-hour limits**, and the time elapsed since the weekly reset.
 - **30-day token count and an API-equivalent cost estimate.** Treat it as a just-for-fun reference figure.
 - **Antigravity CLI conversations, too.** Agents a conversation starts are listed as child rows. Nothing is shown when the Antigravity CLI data directory (`~/.gemini/antigravity-cli`) does not exist.
@@ -82,7 +82,7 @@ CLAUDE  Weekly 94%  5h 88%  1.2B $512   1 running · 1 subagents · 1 processes
 | `Weekly nn%` | Remaining weekly limit |
 | `5h nn%` | Remaining 5-hour limit. Always shown for Claude and Antigravity; shown for Codex only when a 5-hour window is reported |
 | `8.2B $4,321` | 30-day token count and estimated cost (see below) |
-| `cr $57` | What you actually paid in Codex credits over the last 30 days (see below). Shown only when a credit balance is reported |
+| `cr $57 rem $120` | What you actually paid in Codex credits over the last 30 days and the latest remaining credit balance (see below). Shown only when a credit balance is reported |
 | `running` / `subagents` / `processes` | Running rows, subagents, and processes |
 
 Each source's figures are computed separately and never combined.
@@ -187,7 +187,7 @@ The token count and dollar figure on each summary line are an **API-equivalent e
 - Antigravity uses Google's standard Gemini API rates (input, caching, and output, where output includes thinking tokens). A Claude model used from Antigravity is priced at Anthropic's rates.
 - Tool-call fees and service-tier price differences are not included.
 - Tokens from models missing from the pricing table are left out of both the token count and the cost. When such tokens make up 1% or more of the last 30 days, the cost gets a `+?` suffix (for example, `$1,838+?`). A newly released model needs an entry in the pricing table (`rust/src/model.rs`).
-- When Codex credits (purchased beyond your plan's limits) are in use, the cost is followed by the last 30 days' credit spend, as in `cr $57`. It is worked out from the credit balance recorded in your session records, adding back any rise from a purchase, and converted at 25 credits = $1, the rate commonly cited from OpenAI's Codex rate card; it is provisional, as it could not be checked against the official page. Claude's extra usage is not covered, since nothing about it is recorded locally.
+- When Codex credits (purchased beyond your plan's limits) are in use, the cost is followed by the last 30 days' credit spend and the latest remaining credit balance, as in `cr $57 rem $120`. Both are derived from the credit balance recorded in your session records (adding back any rise from a purchase for spend) and converted at 25 credits = $1, the rate commonly cited from OpenAI's Codex rate card; it is provisional, as it could not be checked against the official page. Claude's extra usage is not covered, since nothing about it is recorded locally.
 - Right after startup, the figures read `--B $--` until the first scan completes. `--once` waits for the scan before printing.
 
 ## How it works
@@ -198,7 +198,7 @@ The token count and dollar figure on each summary line are an **API-equivalent e
   - Since Codex 0.157, a single daemon (`codex app-server`) holds the locks of every session, so rows are split by session (root thread), with `app-server <PID>` in the header.
   - The Codex 0.157 daemon sometimes keeps a session's threads after its terminal has been closed. Until it lets go, the ended session keeps showing as `IDLE` or `DONE`. This is on the Codex side, and we are waiting for a Codex fix.
 - **Claude Code**: reads live sessions and their status from `~/.claude/sessions/<pid>.json`, keeping only sessions whose process is alive. Only the `busy` status counts as `RUN`. Model, token, and subagent details come from the transcripts (JSONL) under `~/.claude/projects/`, again reading only what was appended.
-- **Antigravity**: finds, with `lsof`, the `~/.gemini/antigravity-cli/presence/<conversation id>.lock` files that running Antigravity CLI processes hold open. Conversation status and titles come from `conversation_summaries.db`, where `RUNNING`, `BUSY`, and `CANCELING` count as `RUN`. Model and token details come from the per-call usage recorded as protobuf in `conversations/<conversation id>.db`.
+- **Antigravity**: finds, with `lsof`, the `~/.gemini/antigravity-cli/presence/<conversation id>.lock` files that running Antigravity CLI processes hold open. Conversation status and titles come from `conversation_summaries.db`, where `RUNNING`, `BUSY`, and `CANCELING` — or an unfinished turn in `conversations/<conversation id>.db` — count as `RUN`. Model and token details come from the per-call usage recorded as protobuf in `conversations/<conversation id>.db`.
 - The 30-day totals are refreshed in the background at most once every 60 seconds, rereading only files whose size or inode changed. They are kept in memory only and never written to disk.
 
 All of this depends on the internal file formats of Codex, Claude Code, and Antigravity. An update to any of them can change those formats and break the display or leave some values unavailable.

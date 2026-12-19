@@ -4,6 +4,7 @@ mod claude;
 mod codex;
 mod model;
 mod render;
+mod shell;
 mod theme;
 mod usage_tracker;
 

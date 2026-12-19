@@ -4,7 +4,8 @@
 //! provide the source-specific pieces via `UsageSource`.
 
 use crate::model::{
-    codex_credit_spend, CreditSample, ThirtyDayUsage, UsageTotals, CODEX_CREDITS_PER_USD, USAGE_WINDOW_SECONDS,
+    codex_credit_balance, codex_credit_spend, CreditSample, ThirtyDayUsage, UsageTotals, CODEX_CREDITS_PER_USD,
+    USAGE_WINDOW_SECONDS,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -154,6 +155,7 @@ impl ThirtyDayUsageTracker {
             unpriced_tokens,
             cost_usd,
             credit_spend_usd: codex_credit_spend(&mut credit_samples).map(|credits| credits / CODEX_CREDITS_PER_USD),
+            credit_balance_usd: codex_credit_balance(&credit_samples).map(|credits| credits / CODEX_CREDITS_PER_USD),
             sampled_at: now,
         };
 
@@ -170,6 +172,10 @@ impl ThirtyDayUsageTracker {
 
     pub fn credit_spend_usd(&self) -> Option<f64> {
         self.inner.lock().unwrap().summary.as_ref().and_then(|s| s.credit_spend_usd)
+    }
+
+    pub fn credit_balance_usd(&self) -> Option<f64> {
+        self.inner.lock().unwrap().summary.as_ref().and_then(|s| s.credit_balance_usd)
     }
 
     pub fn priced_tokens(&self) -> Option<i64> {

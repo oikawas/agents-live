@@ -4,6 +4,26 @@ English | [日本語](CHANGELOG.ja.md)
 
 User-facing changes, by version. Run `agents-live --version` to see which version you have.
 
+## 0.6.1 (2026-12-20)
+
+### Added
+
+- Running shell and command processes spawned by Claude Code and Antigravity CLI sessions are now discovered via `ps` and shown as `RUN` child rows (`bash`, `zsh`, `shell`, etc.). This surfaces shells not covered by Claude's main transcript alone (such as `Monitor` loops, `!` commands, and subagent shells) as well as Antigravity's foreground and background `run_command` tasks, clearing as soon as the process exits.
+- Running Codex background command sessions (`world_state.state.command_sessions` in the thread rollout) are now also shown as `RUN` `shell` child rows under their owning thread and cleared as soon as `CommandExecution` finishes or the session is removed.
+- The Codex summary line now shows the latest remaining credit balance beside the 30-day credit spend, converted at 25 credits = $1 (e.g., `cr $57 rem $120`).
+- The bottom hint line (`q / Esc / Ctrl-C to stop`) now right-aligns the version number (`v0.6.1`).
+
+### Fixed
+
+- Brightened the Antigravity group header/border (`border`) and summary header (`header`) blues for higher contrast on dark terminals.
+
+- Running Antigravity subagents and main turns could flip to `DONE` / `IDLE` and disappear under `--hide-done`. Another Antigravity process's summary reconciliation can reset `conversation_summaries.db` to `IDLE` while a turn is still running; `agents-live` now also checks each conversation's own DB (`conversations/<conversation id>.db`) for steps beyond the last completed turn so running rows stay `RUN`.
+- Antigravity child agents have empty `title` and `preview` fields and previously fell back to the first 8 characters of their conversation ID; `agents-live` now reads the subagent role name from the conversation summary and displays it as the task title.
+- `agents-live install-statusline --antigravity` now writes `"enabled": true` to `statusLine` in `settings.json` (newer Antigravity CLI versions treat a missing `enabled` field as disabled, stopping quota cache updates). Re-running the command re-enables an already-hooked configuration.
+- Untouched Antigravity quota buckets reporting Unix epoch (`1970-01-01T00:00:00Z`) as `reset_time` are now treated as having no reset time.
+- Updated the Gemini model and pricing table with rates for `gemini-helium` (and unprefixed aliases such as `gemini-neon`, `gemini-carbon`, and `gemini-hydrogen`), `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.1-pro`, and `gemini-3.1-flash-lite`, and stripped Antigravity's `-tiered-<effort>` suffixes (e.g. `gemini-helium-tiered-xhigh`, `gemini-4-hydrogen-tiered-high` / `xhigh`) before lookup so their usage is priced instead of flagging `+?`.
+- Added OpenAI standard-tier rates for `gpt-6.3-astra` and `gpt-6.2-astra` ($8.00 input / $0.40 cached input / $40.00 output per 1M tokens).
+
 ## 0.5.0 (2026-11-23)
 
 ### Added

@@ -91,6 +91,9 @@ fn is_successful_task_stop(tool_result_block: &Value) -> bool {
 pub struct AgentInfo {
     pub description: Option<String>,
     pub subagent_type: Option<String>,
+    /// Raw command string for Bash children, used to deduplicate against live
+    /// shell processes discovered via `ps`.
+    pub command: Option<String>,
     pub started_at: f64,
     pub done_at: Option<f64>,
 }
@@ -434,6 +437,7 @@ impl ClaudeSessionState {
                                             .and_then(|v| v.get("subagent_type"))
                                             .and_then(|v| v.as_str())
                                             .map(|s| s.to_string()),
+                                        command: None,
                                         started_at: event_at,
                                         done_at: None,
                                     },
@@ -451,18 +455,18 @@ impl ClaudeSessionState {
 /// The child row a Bash becomes once it runs in the background, named by
 /// its description or else its command's first line.
 fn bash_child(tool_input: Option<&Value>, started_at: f64) -> AgentInfo {
+    let command = tool_input
+        .and_then(|v| v.get("command"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     AgentInfo {
         description: tool_input
             .and_then(|v| v.get("description"))
             .and_then(|v| v.as_str())
-            .or_else(|| {
-                tool_input
-                    .and_then(|v| v.get("command"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|c| c.lines().next())
-            })
+            .or_else(|| command.as_deref().and_then(|c| c.lines().next()))
             .map(|s| s.to_string()),
         subagent_type: Some("bash".to_string()),
+        command,
         started_at,
         done_at: None,
     }

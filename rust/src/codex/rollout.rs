@@ -1,13 +1,14 @@
 use crate::model::{parse_timestamp, FIVE_HOUR_WINDOW_MINUTES, READ_CHUNK_SIZE};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
 /// Incrementally tails one Codex rollout JSONL file, tracking RUN/IDLE/DONE
-/// phase, current activity, cumulative tokens, and weekly rate-limit
-/// samples. Mirrors `SessionState` in the Python script.
+/// phase, current activity, cumulative tokens, weekly rate-limit samples, and
+/// live background command sessions (`world_state.state.command_sessions`).
 #[derive(Debug, Clone)]
 pub struct SessionState {
     pub path: String,
@@ -27,6 +28,10 @@ pub struct SessionState {
     pub five_hour_resets_at: Option<f64>,
     pub five_hour_sample_at: Option<f64>,
     pub service_tier: Option<String>,
+    /// Active background shell sessions (`session_id -> started_at`), updated
+    /// from `world_state` snapshots and cleared when `CommandExecution`
+    /// completes or `world_state` removes them.
+    pub command_sessions: HashMap<String, f64>,
 }
 
 impl SessionState {
@@ -50,6 +55,7 @@ impl SessionState {
             five_hour_resets_at: None,
             five_hour_sample_at: None,
             service_tier: None,
+            command_sessions: HashMap::new(),
         }
     }
 
@@ -71,6 +77,7 @@ impl SessionState {
             self.phase = "start".to_string();
             self.activity = "starting".to_string();
             self.service_tier = None;
+            self.command_sessions.clear();
         }
         if size == self.offset {
             return;
@@ -150,6 +157,9 @@ impl SessionState {
                     self.phase = "stop".to_string();
                     self.phase_at = event_at.unwrap_or_else(now_secs);
                     self.activity = "stopped".to_string();
+                    if event_type == "shutdown_complete" {
+                        self.command_sessions.clear();
+                    }
                 }
                 "agent_message" | "user_message" if self.phase == "run" => {
                     self.activity = if event_type == "agent_message" {
@@ -161,6 +171,15 @@ impl SessionState {
                 "item_started" => {
                     if let Some(item) = payload.get("item").and_then(|v| v.as_object()) {
                         self.activity = activity_for_item(item);
+                    }
+                }
+                "item_completed" => {
+                    if let Some(item) = payload.get("item").and_then(|v| v.as_object()) {
+                        if item.get("type").and_then(|v| v.as_str()) == Some("CommandExecution") {
+                            if let Some(pid) = item.get("process_id").and_then(|v| v.as_str()) {
+                                self.command_sessions.remove(pid);
+                            }
+                        }
                     }
                 }
                 "token_count" => {
@@ -189,6 +208,36 @@ impl SessionState {
                 "reasoning" => self.activity = "thinking".to_string(),
                 "message" => self.activity = "responding".to_string(),
                 _ => {}
+            }
+        } else if outer_type == "world_state" {
+            self.consume_world_state(payload, event_at);
+        }
+    }
+
+    fn consume_world_state(&mut self, payload: &serde_json::Map<String, Value>, event_at: Option<f64>) {
+        if payload.get("full").and_then(|v| v.as_bool()) == Some(true) {
+            self.command_sessions.clear();
+        }
+        let sessions = match payload
+            .get("state")
+            .and_then(|v| v.get("command_sessions"))
+            .and_then(|v| v.get("sessions"))
+            .and_then(|v| v.as_object())
+        {
+            Some(s) => s,
+            None => return,
+        };
+        let ts = event_at.unwrap_or(self.last_event_at);
+        for (session_id, entry) in sessions {
+            let running = entry
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("running"))
+                .unwrap_or(false);
+            if running {
+                self.command_sessions.entry(session_id.clone()).or_insert(ts);
+            } else {
+                self.command_sessions.remove(session_id);
             }
         }
     }
@@ -316,6 +365,9 @@ pub fn activity_for_item(item: &serde_json::Map<String, Value>) -> String {
 pub fn relevant_event_line(raw_line: &[u8]) -> bool {
     let prefix = &raw_line[..raw_line.len().min(768)];
     if contains(prefix, b"\"type\":\"event_msg\"") {
+        if contains(prefix, b"\"type\":\"item_completed\"") {
+            return contains(prefix, b"\"CommandExecution\"");
+        }
         return [
             "\"type\":\"task_started\"",
             "\"type\":\"task_complete\"",
@@ -330,6 +382,9 @@ pub fn relevant_event_line(raw_line: &[u8]) -> bool {
         ]
         .iter()
         .any(|marker| contains(prefix, marker.as_bytes()));
+    }
+    if contains(prefix, b"\"type\":\"world_state\"") {
+        return contains(prefix, b"\"command_sessions\"");
     }
     if contains(prefix, b"\"type\":\"response_item\"") {
         return [
@@ -383,5 +438,34 @@ mod tests {
         state.consume_token_count(&weekly_only, Some(300.0));
         assert_eq!(state.five_hour_used_percent, None);
         assert_eq!(state.five_hour_sample_at, None);
+    }
+
+    #[test]
+    fn command_sessions_track_world_state_and_clear_on_completion_or_null() {
+        let mut state = SessionState::new("/nonexistent".to_string());
+        let running_line = br#"{"timestamp":"2026-12-01T10:00:00Z","type":"world_state","payload":{"full":false,"state":{"command_sessions":{"sessions":{"101":{"session_id":101,"status":"Running","in_use":false},"102":{"session_id":102,"status":"Running","in_use":false}}}}}}"#;
+        assert!(relevant_event_line(running_line));
+        state.consume(&serde_json::from_slice(running_line).unwrap());
+        assert_eq!(2, state.command_sessions.len());
+        let started_101 = state.command_sessions["101"];
+
+        // Completing CommandExecution clears 101 immediately.
+        let completed_line = br#"{"timestamp":"2026-12-01T10:00:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","process_id":"101","command":["/bin/zsh","-lc","echo ok"]}}}"#;
+        assert!(relevant_event_line(completed_line));
+        state.consume(&serde_json::from_slice(completed_line).unwrap());
+        assert!(!state.command_sessions.contains_key("101"));
+        assert!(state.command_sessions.contains_key("102"));
+        assert!(started_101 > 0.0);
+
+        // Non-CommandExecution item_completed is ignored by the pre-filter.
+        assert!(!relevant_event_line(
+            br#"{"timestamp":"2026-12-01T10:00:06Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning"}}}"#
+        ));
+
+        // world_state patch with null removes 102.
+        let cleared_line = br#"{"timestamp":"2026-12-01T10:00:10Z","type":"world_state","payload":{"full":false,"state":{"command_sessions":{"sessions":{"102":null}}}}}"#;
+        assert!(relevant_event_line(cleared_line));
+        state.consume(&serde_json::from_slice(cleared_line).unwrap());
+        assert!(state.command_sessions.is_empty());
     }
 }

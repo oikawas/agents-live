@@ -59,11 +59,24 @@ pub fn snapshot(
         logs.clear();
         return (Vec::new(), HashMap::new(), lock_error);
     }
+    let (threads, states, db_error) = snapshot_held(home, &held, logs);
+    let error = match (lock_error, db_error) {
+        (Some(a), Some(b)) => Some(format!("{}; {}", a, b)),
+        (a, b) => a.or(b),
+    };
+    (threads, states, error)
+}
+
+fn snapshot_held(
+    home: &Path,
+    held: &HashMap<String, i64>,
+    logs: &mut HashMap<String, ConversationLog>,
+) -> (Vec<Thread>, HashMap<String, AgentRowState>, Option<String>) {
     let (conversations, db_error) = match load_conversations(home) {
         Ok(c) => (c, None),
         Err(err) => (HashMap::new(), Some(format!("antigravity summaries unavailable: {}", err))),
     };
-    let shown = shown_conversations(&held, &conversations);
+    let shown = shown_conversations(held, &conversations);
     // Account-wide limits, cached by the optional statusLine hook.
     let quota = latest_quota(home);
     let shown_ids: HashSet<&str> = shown.iter().map(|(id, _)| id.as_str()).collect();
@@ -90,11 +103,20 @@ pub fn snapshot(
             cursor = conversations.get(&p).and_then(|c| c.parent_id.clone()).filter(|q| shown_ids.contains(q.as_str()));
         }
         let status = conversation.map(|c| c.status.as_str()).unwrap_or("");
-        let running = status_is_running(status);
+        let killed = conversation.map(|c| c.killed).unwrap_or(false);
+        let running = !killed && (status_is_running(status) || log.turn_in_progress());
         let first_call_at = log.events.first().map(|e| e.at);
         let last_call_at = log.events.last().map(|e| e.at);
         let title = conversation
-            .map(|c| if c.title.trim().is_empty() { c.preview.clone() } else { c.title.clone() })
+            .map(|c| {
+                if !c.title.trim().is_empty() {
+                    c.title.clone()
+                } else if !c.preview.trim().is_empty() {
+                    c.preview.clone()
+                } else {
+                    c.agent_role.clone().unwrap_or_default()
+                }
+            })
             .unwrap_or_default();
         let thread = Thread {
             id: id.clone(),
@@ -116,19 +138,38 @@ pub fn snapshot(
             depth,
             origin: ORIGIN.to_string(),
         };
-        let phase_at = conversation
-            .and_then(|c| c.last_modified_at)
-            .or(last_call_at)
-            .unwrap_or(thread.created_at_ms as f64 / 1000.0);
-        let activity = match status {
-            "CASCADE_RUN_STATUS_CANCELING" => "canceling",
-            _ if running => "running",
-            _ => "complete",
+        let phase_at = if running {
+            log.turn_started_at
+                .or_else(|| conversation.and_then(|c| c.last_modified_at))
+                .or(last_call_at)
+                .unwrap_or(thread.created_at_ms as f64 / 1000.0)
+        } else {
+            conversation
+                .and_then(|c| c.last_modified_at)
+                .or(log.last_step_at)
+                .or(last_call_at)
+                .unwrap_or(thread.created_at_ms as f64 / 1000.0)
+        };
+        let phase = if killed {
+            "stop"
+        } else if running {
+            "run"
+        } else {
+            "done"
+        };
+        let activity = if killed {
+            "stopped"
+        } else {
+            match status {
+                "CASCADE_RUN_STATUS_CANCELING" => "canceling",
+                _ if running => "running",
+                _ => "complete",
+            }
         };
         states.insert(
             id.clone(),
             AgentRowState {
-                phase: if running { "run".to_string() } else { "done".to_string() },
+                phase: phase.to_string(),
                 phase_at,
                 activity: activity.to_string(),
                 total_tokens: Some(log.total_tokens()),
@@ -144,11 +185,7 @@ pub fn snapshot(
         threads.push(thread);
     }
     logs.retain(|id, _| shown_ids.contains(id.as_str()));
-    let error = match (lock_error, db_error) {
-        (Some(a), Some(b)) => Some(format!("{}; {}", a, b)),
-        (a, b) => a.or(b),
-    };
-    (threads, states, error)
+    (threads, states, db_error)
 }
 
 #[cfg(test)]
@@ -164,6 +201,8 @@ mod tests {
             status: "CASCADE_RUN_STATUS_IDLE".to_string(),
             parent_id: parent.map(|p| p.to_string()),
             agent_name: String::new(),
+            agent_role: None,
+            killed: false,
             last_modified_at: None,
             created_at: None,
         }
@@ -196,5 +235,104 @@ mod tests {
         assert!(status_is_running("CASCADE_RUN_STATUS_CANCELING"));
         assert!(!status_is_running("CASCADE_RUN_STATUS_IDLE"));
         assert!(!status_is_running("CASCADE_RUN_STATUS_UNSPECIFIED"));
+    }
+
+    fn step_meta_ts(secs: u64) -> Vec<u8> {
+        fn enc(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        let mut ts = vec![0x08];
+        enc(secs, &mut ts);
+        let mut meta = vec![0x0a];
+        enc(ts.len() as u64, &mut meta);
+        meta.extend_from_slice(&ts);
+        meta
+    }
+
+    #[test]
+    fn child_with_stale_idle_summary_stays_running_until_executor_metadata_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("conversations")).unwrap();
+
+        let sum = rusqlite::Connection::open(home.join("conversation_summaries.db")).unwrap();
+        sum.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                last_modified_time TEXT NOT NULL DEFAULT '0001-01-01 00:00:00+00:00',
+                raw_summary BLOB,
+                killed INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        // Parent is idle waiting for children; both children have stale IDLE
+        // status (as happens after another process's summary reconciliation).
+        sum.execute(
+            "INSERT INTO conversation_summaries
+             (conversation_id, title, workspace_uris, status, parent_conversation_id, agent_name, last_modified_time, killed)
+             VALUES
+             ('root-1', 'Parent task', '[\"file:///tmp/proj\"]', 'CASCADE_RUN_STATUS_IDLE', '', '', '2026-11-20 10:00:00+00:00', 0),
+             ('child-run', '', '[\"file:///tmp/proj\"]', 'CASCADE_RUN_STATUS_IDLE', 'root-1', 'research', '0001-01-01 00:00:00+00:00', 0),
+             ('child-killed', '', '[\"file:///tmp/proj\"]', 'CASCADE_RUN_STATUS_IDLE', 'root-1', 'research', '0001-01-01 00:00:00+00:00', 1)",
+            [],
+        )
+        .unwrap();
+
+        let create_conv = |id: &str| {
+            let c = rusqlite::Connection::open(home.join("conversations").join(format!("{}.db", id))).unwrap();
+            c.execute_batch(
+                "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+                 CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            c
+        };
+        let parent_db = create_conv("root-1");
+        parent_db.execute("INSERT INTO steps (idx, metadata) VALUES (0, ?1)", [step_meta_ts(1_700_000_000)]).unwrap();
+        parent_db.execute("INSERT INTO steps (idx, metadata) VALUES (1, ?1)", [step_meta_ts(1_700_000_010)]).unwrap();
+        parent_db.execute("INSERT INTO executor_metadata (idx, data) VALUES (0, ?1)", [vec![0x18u8, 1]]).unwrap();
+
+        let child_db = create_conv("child-run");
+        child_db.execute("INSERT INTO steps (idx, metadata) VALUES (0, ?1)", [step_meta_ts(1_700_000_020)]).unwrap();
+        child_db.execute("INSERT INTO steps (idx, metadata) VALUES (1, ?1)", [step_meta_ts(1_700_000_030)]).unwrap();
+
+        let killed_db = create_conv("child-killed");
+        killed_db.execute("INSERT INTO steps (idx, metadata) VALUES (0, ?1)", [step_meta_ts(1_700_000_025)]).unwrap();
+
+        let held: HashMap<String, i64> = [("root-1".to_string(), 77)].into_iter().collect();
+        let mut logs = HashMap::new();
+        let (threads, states, err) = snapshot_held(home, &held, &mut logs);
+        assert_eq!(None, err);
+        assert_eq!(3, threads.len());
+        assert_eq!("done", states["root-1"].phase);
+        assert_eq!("run", states["child-run"].phase);
+        assert_eq!("running", states["child-run"].activity);
+        assert_eq!(1_700_000_020.0, states["child-run"].phase_at);
+        assert_eq!("stop", states["child-killed"].phase);
+        assert_eq!("stopped", states["child-killed"].activity);
+
+        // Once the child writes executor_metadata covering step 1, it finishes
+        // and falls back to last_step_at even if last_modified_time stays zero.
+        child_db.execute("INSERT INTO executor_metadata (idx, data) VALUES (0, ?1)", [vec![0x18u8, 1]]).unwrap();
+        logs.clear();
+        let (_, states, _) = snapshot_held(home, &held, &mut logs);
+        assert_eq!("done", states["child-run"].phase);
+        assert_eq!("complete", states["child-run"].activity);
+        assert_eq!(1_700_000_030.0, states["child-run"].phase_at);
     }
 }

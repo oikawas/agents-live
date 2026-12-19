@@ -104,8 +104,8 @@ pub fn claude_theme() -> Palette {
 /// Claude orange.
 pub fn antigravity_theme() -> Palette {
     base_palette(
-        "\x1b[1;38;5;33m",
-        "\x1b[38;5;25m",
+        "\x1b[1;38;5;39m",
+        "\x1b[38;5;75m",
         "\x1b[1;38;5;75m",
         "\x1b[1;38;5;153m",
         "\x1b[38;5;103m",

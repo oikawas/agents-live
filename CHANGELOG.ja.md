@@ -4,6 +4,26 @@
 
 利用者から見た変更を、バージョンごとに記録します。バージョン番号は `agents-live --version` で確認できます。
 
+## 0.6.1（2026-12-20）
+
+### 追加
+
+- Claude Code と Antigravity CLI のセッション配下で実行中のシェル／コマンドプロセスを、`ps` から検出して子行（`bash` / `zsh` / `shell` など）として `RUN` 表示するようにしました。Claude のトランスクリプトだけでは拾えない `Monitor`・`!` コマンド・サブエージェント由来のシェルや、Antigravity の `run_command`（フォアグラウンド／バックグラウンド）も表示され、プロセス終了とともに消えます。
+- Codex のロールアウトに記録される実行中のコマンドセッション（`world_state.state.command_sessions`）も、各スレッド配下の子行（`shell`）として `RUN` 表示し、`CommandExecution` 完了またはセッション消去時に取り除くようにしました。
+- Codex の集計行で、直近30日のクレジット消費額（`cr $57`）の横に、最新のクレジット残額をドル換算（25クレジット＝$1）で `rem $120` の形で表示するようにしました。
+- 最下行（`q / Esc / Ctrl-C to stop`）の右端にバージョン番号（`v0.6.1`）を表示するようにしました。
+
+### 修正
+
+- Antigravity のグループ見出し・枠線（`border`）と集計見出し（`header`）の青色を明るくし、暗い背景での視認性・コントラストを高めました。
+
+- Antigravity の実行中のサブエージェントやメインのターンが、完了扱い（`DONE` / `IDLE`）になって `--hide-done` 時に一覧から消えることがありました。別の Antigravity プロセスの起動時調整などで `conversation_summaries.db` の状態が `IDLE` に上書きされても、各会話の DB（`conversations/<会話ID>.db`）の進行中ステップから `RUN` と判定するようにしました。
+- Antigravity の子エージェントは `title` と `preview` が空のため作業名欄に会話 ID の先頭8文字が表示されていましたが、サマリーに記録されているサブエージェントのロール名を表示するようにしました。
+- `agents-live install-statusline --antigravity` が `settings.json` の `statusLine` に `"enabled": true` を書き込むようにしました（新しい Antigravity CLI では `enabled` が無い設定が無効化され、週次制限・5時間制限のキャッシュが更新されなくなっていました）。すでに無効化されている環境でも、コマンドを再実行すれば有効に戻ります。
+- Antigravity の未使用枠で `reset_time` が Unix エポック（`1970-01-01T00:00:00Z`）のとき、リセット時刻未設定として扱うようにしました。
+- Gemini のモデル・価格表を更新し、`gemini-helium`（および `4-` を省いた `gemini-neon` / `gemini-carbon` / `gemini-hydrogen` などの別名）、`gemini-4-carbon`・`gemini-4-argon`・`gemini-3.8-flash`・`gemini-3.6-flash`・`gemini-3.1-pro`・`gemini-3.1-flash-lite` の単価を追加しました。また、Antigravity が記録する `-tiered-<effort>` 付きモデル名（`gemini-helium-tiered-xhigh`、`gemini-4-hydrogen-tiered-high` / `xhigh` など）を元のモデルの単価で換算するようにし、金額に `+?` が付いていた問題を解消しました。
+- Codex の新しいモデル `gpt-6.3-astra` と `gpt-6.2-astra` の単価（Standard: 入力 $8.00 / キャッシュ入力 $0.40 / 出力 $40.00）を追加しました。
+
 ## 0.5.0（2026-11-23）
 
 ### 追加

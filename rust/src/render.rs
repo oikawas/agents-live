@@ -181,6 +181,7 @@ impl Dashboard {
             let active_ids: std::collections::HashSet<&String> =
                 codex_threads.iter().map(|t| &t.id).collect();
             self.trackers.retain(|id, _| active_ids.contains(id));
+            let mut codex_shell_threads = Vec::new();
             for thread in &codex_threads {
                 let tracker = self
                     .trackers
@@ -207,8 +208,43 @@ impl Dashboard {
                         service_tier: tracker.service_tier.clone(),
                     },
                 );
+                let mut cmd_sessions: Vec<(&String, &f64)> = tracker.command_sessions.iter().collect();
+                cmd_sessions.sort_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)));
+                for (session_id, started_at) in cmd_sessions {
+                    let spawn_id = format!("{}:shell:{}", thread.id, session_id);
+                    codex_shell_threads.push(Thread {
+                        id: spawn_id.clone(),
+                        pid: thread.pid,
+                        rollout_path: String::new(),
+                        source: String::new(),
+                        cwd: thread.cwd.clone(),
+                        title: format!("session {}", session_id),
+                        session_name: None,
+                        model: None,
+                        tokens_used: None,
+                        nickname: Some("shell".to_string()),
+                        role: None,
+                        agent_path: None,
+                        created_at_ms: (*started_at * 1000.0) as i64,
+                        reasoning_effort: None,
+                        parent_id: Some(thread.id.clone()),
+                        kind: "spawn".to_string(),
+                        depth: thread.depth + 1,
+                        origin: "codex".to_string(),
+                    });
+                    states.insert(
+                        spawn_id,
+                        AgentRowState {
+                            phase: "run".to_string(),
+                            phase_at: *started_at,
+                            activity: "running".to_string(),
+                            ..AgentRowState::default()
+                        },
+                    );
+                }
             }
             threads.extend(codex_threads);
+            threads.extend(codex_shell_threads);
         }
 
         if self.args.claude == "on" {
@@ -230,6 +266,33 @@ impl Dashboard {
             }
             threads.extend(agy_threads);
             states.extend(agy_states);
+        }
+
+        let claude_pids: std::collections::HashSet<i64> = threads
+            .iter()
+            .filter(|t| t.origin == "claude" && t.kind == "main" && t.pid > 0)
+            .map(|t| t.pid)
+            .collect();
+        let agy_pids: std::collections::HashSet<i64> = threads
+            .iter()
+            .filter(|t| t.origin == "antigravity" && t.kind == "main" && t.pid > 0)
+            .map(|t| t.pid)
+            .collect();
+        if !claude_pids.is_empty() || !agy_pids.is_empty() {
+            let live_shells = crate::shell::discover_child_shells(&claude_pids, &agy_pids);
+            let mut tracked_claude_bash: HashMap<String, Vec<String>> = HashMap::new();
+            for (session_id, tracker) in &self.claude_trackers {
+                let cmds: Vec<String> = tracker
+                    .agents
+                    .values()
+                    .filter(|info| info.done_at.is_none() && info.subagent_type.as_deref() == Some("bash"))
+                    .filter_map(|info| info.command.clone().or_else(|| info.description.clone()))
+                    .collect();
+                if !cmds.is_empty() {
+                    tracked_claude_bash.insert(session_id.clone(), cmds);
+                }
+            }
+            attach_live_shells(&mut threads, &mut states, &live_shells, &tracked_claude_bash, now_secs());
         }
 
         self.error = if errors.is_empty() {
@@ -446,13 +509,19 @@ impl Dashboard {
         }
     }
 
-    fn usage_for(&self, origin: &str) -> (Option<i64>, Option<f64>, Option<i64>, Option<f64>) {
+    fn usage_for(&self, origin: &str) -> (Option<i64>, Option<f64>, Option<i64>, Option<f64>, Option<f64>) {
         let tracker = match origin {
             "claude" => &self.claude_usage_tracker,
             "antigravity" => &self.antigravity_usage_tracker,
             _ => &self.usage_tracker,
         };
-        (tracker.priced_tokens(), tracker.cost_usd(), tracker.unpriced_tokens(), tracker.credit_spend_usd())
+        (
+            tracker.priced_tokens(),
+            tracker.cost_usd(),
+            tracker.unpriced_tokens(),
+            tracker.credit_spend_usd(),
+            tracker.credit_balance_usd(),
+        )
     }
 
     fn source_counts(visible: &[&Thread], states: &HashMap<String, AgentRowState>, origin: &str) -> (i64, i64, i64) {
@@ -567,13 +636,14 @@ impl Dashboard {
     ) -> String {
         let source_tag = source_tag(origin);
         let weekly_used_percent = Self::latest_weekly_percent(visible, states, origin);
-        let (priced_tokens, priced_cost, unpriced_tokens, credit_spend) = self.usage_for(origin);
+        let (priced_tokens, priced_cost, unpriced_tokens, credit_spend, credit_balance) = self.usage_for(origin);
         let tokens_label = billions_token_label(priced_tokens);
         let cost_label = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             estimated_cost_label(priced_cost),
             unpriced_marker(priced_tokens, unpriced_tokens),
-            credit_spend_label(credit_spend)
+            credit_spend_label(credit_spend),
+            credit_balance_label(credit_balance)
         );
         let (running, child_count, process_count) = Self::source_counts(visible, states, origin);
         let counts = format!("{} running \u{b7} {} subagents \u{b7} {} processes", running, child_count, process_count);
@@ -978,7 +1048,7 @@ impl Dashboard {
     }
 
     fn fit_height(&self, header: &str, body: &[String], height: i64, width: i64) -> String {
-        let quit_hint = self.painted_header("q / Esc / Ctrl-C to stop", "dim");
+        let quit_hint = self.painted_header(&format_footer(width), "dim");
         if (body.len() as i64) + 2 <= height {
             let mut out = vec![header.to_string()];
             out.extend(body.iter().cloned());
@@ -1032,6 +1102,23 @@ impl Dashboard {
 ///   status and is still open lost its notification -- e.g. it went to a
 ///   session forked off this one. A child started after it is not covered:
 ///   the status file is read before the transcript catches up.
+/// Bottom hint line with the version right-aligned, leaving 1 column of
+/// margin so `--all-idle-red-screen` (`width - 1`) and terminal auto-wrap
+/// never clip the trailing digit.
+fn format_footer(width: i64) -> String {
+    let left = "q / Esc / Ctrl-C to stop";
+    let right = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let target = (width - 1).max(0) as usize;
+    let left_w = display_width(left);
+    let right_w = display_width(&right);
+    if target >= left_w + right_w + 1 {
+        let gap = target - left_w - right_w;
+        format!("{}{}{}", left, " ".repeat(gap), right)
+    } else {
+        fit(left, width, false)
+    }
+}
+
 fn claude_child_done_at(
     info: &crate::claude::transcript::AgentInfo,
     status: Option<&str>,
@@ -1053,6 +1140,70 @@ fn claude_child_done_at(
 /// the turn ended.
 fn claude_status_is_running(status: Option<&str>) -> bool {
     status == Some("busy")
+}
+
+/// Append live shell child processes discovered via `ps` as `RUN` child rows
+/// under their owning Claude Code or Antigravity CLI session. Claude shells
+/// whose command already matches a running transcript-tracked `bash` child are
+/// skipped to avoid duplicate rows.
+fn attach_live_shells(
+    threads: &mut Vec<Thread>,
+    states: &mut HashMap<String, AgentRowState>,
+    live_shells: &HashMap<i64, Vec<crate::shell::LiveShell>>,
+    tracked_claude_bash: &HashMap<String, Vec<String>>,
+    now: f64,
+) {
+    if live_shells.is_empty() {
+        return;
+    }
+    let parents: Vec<(String, i64, String, String)> = threads
+        .iter()
+        .filter(|t| t.kind == "main" && (t.origin == "claude" || t.origin == "antigravity"))
+        .map(|t| (t.id.clone(), t.pid, t.cwd.clone(), t.origin.clone()))
+        .collect();
+    for (parent_id, pid, cwd, origin) in parents {
+        let shells = match live_shells.get(&pid) {
+            Some(s) => s,
+            None => continue,
+        };
+        let tracked = tracked_claude_bash.get(&parent_id).map(Vec::as_slice).unwrap_or(&[]);
+        for shell in shells {
+            if origin == "claude" && crate::shell::matches_tracked_bash(&shell.command, tracked) {
+                continue;
+            }
+            let started_at = (now - shell.elapsed_secs).max(0.0);
+            let spawn_id = format!("{}:shell:{}", parent_id, shell.pid);
+            threads.push(Thread {
+                id: spawn_id.clone(),
+                pid,
+                rollout_path: String::new(),
+                source: String::new(),
+                cwd: cwd.clone(),
+                title: shell.command.clone(),
+                session_name: None,
+                model: None,
+                tokens_used: None,
+                nickname: Some(shell.name.clone()),
+                role: None,
+                agent_path: None,
+                created_at_ms: (started_at * 1000.0) as i64,
+                reasoning_effort: None,
+                parent_id: Some(parent_id.clone()),
+                kind: "spawn".to_string(),
+                depth: 1,
+                origin: origin.clone(),
+            });
+            states.insert(
+                spawn_id,
+                AgentRowState {
+                    phase: "run".to_string(),
+                    phase_at: started_at,
+                    activity: "running".to_string(),
+                    ..AgentRowState::default()
+                },
+            );
+        }
+    }
 }
 
 fn display_width_bound<F: Fn(&Thread) -> String>(group: &[&Thread], f: F, min: i64, max: i64) -> i64 {
@@ -1826,7 +1977,9 @@ mod tests {
         assert!(lines[0].starts_with("CODEX AGENTS LIVE"));
         assert!(lines[2].contains("CODEX"));
         assert!(lines[3].contains("more rows omitted"));
-        assert_eq!("q / Esc / Ctrl-C to stop", lines[4]);
+        assert!(lines[4].starts_with("q / Esc / Ctrl-C to stop"));
+        assert!(lines[4].ends_with(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(119, display_width(lines[4]));
         assert!(!output.contains("PID 1"));
 
         // with only two rows the header and the omission notice win
@@ -1840,7 +1993,7 @@ mod tests {
     #[test]
     fn claude_children_end_with_the_process_and_bash_ends_when_idle() {
         use crate::claude::transcript::AgentInfo;
-        let bash = AgentInfo { description: None, subagent_type: Some("bash".to_string()), started_at: 100.0, done_at: None };
+        let bash = AgentInfo { description: None, subagent_type: Some("bash".to_string()), command: None, started_at: 100.0, done_at: None };
         let agent = AgentInfo { subagent_type: Some("general-purpose".to_string()), ..bash.clone() };
         // still running while the session says busy/shell
         assert_eq!(claude_child_done_at(&bash, Some("shell"), 150.0, Some(50.0)), None);
@@ -1855,6 +2008,52 @@ mod tests {
         // its own notification wins
         let done = AgentInfo { done_at: Some(130.0), ..bash.clone() };
         assert_eq!(claude_child_done_at(&done, Some("busy"), 150.0, Some(50.0)), Some(130.0));
+    }
+
+    #[test]
+    fn live_shells_attach_to_claude_and_antigravity_without_duplicating_tracked_bash() {
+        use crate::shell::LiveShell;
+        let mut threads = vec![
+            Thread { pid: 1000, ..thread("claude-1", "claude") },
+            Thread { pid: 2000, ..thread("agy-1", "antigravity") },
+        ];
+        let mut states: HashMap<String, AgentRowState> = [
+            ("claude-1".to_string(), AgentRowState { phase: "done".to_string(), ..Default::default() }),
+            ("agy-1".to_string(), AgentRowState { phase: "done".to_string(), ..Default::default() }),
+        ]
+        .into_iter()
+        .collect();
+        let live_shells: HashMap<i64, Vec<LiveShell>> = [
+            (
+                1000,
+                vec![
+                    LiveShell { pid: 101, ppid: 1000, name: "bash".to_string(), command: "cargo test".to_string(), elapsed_secs: 40.0 },
+                    LiveShell { pid: 102, ppid: 1000, name: "bash".to_string(), command: "until grep -q ok log".to_string(), elapsed_secs: 90.0 },
+                ],
+            ),
+            (
+                2000,
+                vec![LiveShell { pid: 201, ppid: 2000, name: "zsh".to_string(), command: "swift test".to_string(), elapsed_secs: 15.0 }],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let tracked: HashMap<String, Vec<String>> =
+            [("claude-1".to_string(), vec!["cargo test".to_string()])].into_iter().collect();
+
+        attach_live_shells(&mut threads, &mut states, &live_shells, &tracked, 1000.0);
+
+        // `cargo test` was deduplicated against the tracked Claude bash; the
+        // untracked `until grep` and Antigravity's `swift test` were attached.
+        assert!(!states.contains_key("claude-1:shell:101"));
+        assert_eq!("run", states["claude-1:shell:102"].phase);
+        assert_eq!(910.0, states["claude-1:shell:102"].phase_at);
+        assert_eq!("run", states["agy-1:shell:201"].phase);
+        assert_eq!(985.0, states["agy-1:shell:201"].phase_at);
+        let agy_row = threads.iter().find(|t| t.id == "agy-1:shell:201").unwrap();
+        assert_eq!("spawn", agy_row.kind);
+        assert_eq!(Some("zsh".to_string()), agy_row.nickname);
+        assert_eq!("swift test", agy_row.title);
     }
 
     #[test]

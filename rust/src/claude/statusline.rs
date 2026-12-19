@@ -247,14 +247,17 @@ impl HookTarget<'_> {
     }
 
     /// The statusLine value that runs `command`. Antigravity keeps its other
-    /// statusLine options; with no command of its own before, its built-in
-    /// status line is stacked under ours, since the hook prints nothing then.
+    /// statusLine options, marks the hook `enabled: true` (newer CLI releases
+    /// treat a missing `enabled` field as disabled), and with no command of
+    /// its own before, stacks its built-in status line under ours since the
+    /// hook prints nothing then.
     fn status_line(&self, original: &Value, command: String, original_command: &str) -> Value {
         if !self.antigravity {
             return json!({"type": "command", "command": command});
         }
         let mut value = if original.is_object() { original.clone() } else { json!({}) };
         value["command"] = Value::String(command);
+        value["enabled"] = Value::Bool(true);
         if original_command.is_empty() {
             value["stack_with_default"] = Value::Bool(true);
         }
@@ -320,7 +323,9 @@ fn install_for(target: &HookTarget, exe: &Path) -> Result<Vec<String>, String> {
             }
         };
         let command = hook_command_with(exe, target.home_flag, status_line_command(Some(&original)).unwrap_or(""));
-        if status_line_command(current.as_ref()) == Some(command.as_str()) {
+        let already_enabled = !target.antigravity
+            || current.as_ref().and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()) == Some(true);
+        if status_line_command(current.as_ref()) == Some(command.as_str()) && already_enabled {
             messages.push("Already installed: statusLine already runs the agents-live hook.".to_string());
             return Ok(messages);
         }
@@ -460,11 +465,22 @@ mod tests {
         let installed: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!("dark", installed["colorScheme"]);
         assert_eq!("/opt/bin/agents-live statusline ''", installed["statusLine"]["command"]);
+        assert_eq!(true, installed["statusLine"]["enabled"]);
         // nothing printed of our own, so the built-in line must stay
         assert_eq!(true, installed["statusLine"]["stack_with_default"]);
         assert!(installed["statusLine"].get("type").is_none());
-        // a second run changes nothing
+        // a second run changes nothing when already enabled
         assert!(install_antigravity(home, Path::new("/opt/bin/agents-live"), None).unwrap()[0].starts_with("Already installed"));
+
+        // if the CLI disables it (e.g. after upgrading from a config without
+        // `enabled`), re-running install re-enables it and keeps the sidecar
+        let mut disabled = installed.clone();
+        disabled["statusLine"]["enabled"] = Value::Bool(false);
+        std::fs::write(&settings, serde_json::to_string_pretty(&disabled).unwrap()).unwrap();
+        let reenabling = install_antigravity(home, Path::new("/opt/bin/agents-live"), None).unwrap();
+        assert!(reenabling[0].starts_with("Installed:"), "{:?}", reenabling);
+        let reenabled: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(true, reenabled["statusLine"]["enabled"]);
 
         uninstall_antigravity(home).unwrap();
         let restored: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
