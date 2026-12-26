@@ -130,6 +130,7 @@ Antigravity の `Weekly` と `5h` は、Gemini と、それ以外のモデル（
 | `--process PID` | 指定した Codex の PID だけを表示する | |
 | `--hide-done` | 完了したサブエージェントを隠す（別名 `--hide-done-children`） | |
 | `--show-guardians` | Codex 内部の guardian スレッドも表示する | |
+| `--shells on\|off` | シェル／コマンド実行の子行（`bash`・`zsh`・Codex のコマンドセッション等）を表示するか | `off` |
 | `--group-order codex-first\|claude-first` | Codex と Claude のどちらのグループを上に置くか。Antigravity は常に最後 | `codex-first` |
 | `--group-sort created\|session-name` | 各由来の中での PID グループの並び順 | `created` |
 | `--compact-groups on\|off` | グループの間の空行を省くか | `on` |

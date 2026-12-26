@@ -94,6 +94,10 @@ pub struct Args {
     #[arg(long = "show-guardians", default_value_t = false)]
     pub show_guardians: bool,
 
+    /// show or hide shell/command child rows (bash, zsh, Codex command sessions)
+    #[arg(long, default_value = "off", value_parser = ["on", "off"])]
+    pub shells: String,
+
     /// order PID groups by creation time or root session name
     #[arg(long = "group-sort", default_value = "created", value_parser = ["created", "session-name"])]
     pub group_sort: String,

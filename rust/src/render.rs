@@ -208,39 +208,41 @@ impl Dashboard {
                         service_tier: tracker.service_tier.clone(),
                     },
                 );
-                let mut cmd_sessions: Vec<(&String, &f64)> = tracker.command_sessions.iter().collect();
-                cmd_sessions.sort_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)));
-                for (session_id, started_at) in cmd_sessions {
-                    let spawn_id = format!("{}:shell:{}", thread.id, session_id);
-                    codex_shell_threads.push(Thread {
-                        id: spawn_id.clone(),
-                        pid: thread.pid,
-                        rollout_path: String::new(),
-                        source: String::new(),
-                        cwd: thread.cwd.clone(),
-                        title: format!("session {}", session_id),
-                        session_name: None,
-                        model: None,
-                        tokens_used: None,
-                        nickname: Some("shell".to_string()),
-                        role: None,
-                        agent_path: None,
-                        created_at_ms: (*started_at * 1000.0) as i64,
-                        reasoning_effort: None,
-                        parent_id: Some(thread.id.clone()),
-                        kind: "spawn".to_string(),
-                        depth: thread.depth + 1,
-                        origin: "codex".to_string(),
-                    });
-                    states.insert(
-                        spawn_id,
-                        AgentRowState {
-                            phase: "run".to_string(),
-                            phase_at: *started_at,
-                            activity: "running".to_string(),
-                            ..AgentRowState::default()
-                        },
-                    );
+                if self.args.shells == "on" {
+                    let mut cmd_sessions: Vec<(&String, &f64)> = tracker.command_sessions.iter().collect();
+                    cmd_sessions.sort_by(|a, b| a.1.total_cmp(b.1).then_with(|| a.0.cmp(b.0)));
+                    for (session_id, started_at) in cmd_sessions {
+                        let spawn_id = format!("{}:shell:{}", thread.id, session_id);
+                        codex_shell_threads.push(Thread {
+                            id: spawn_id.clone(),
+                            pid: thread.pid,
+                            rollout_path: String::new(),
+                            source: String::new(),
+                            cwd: thread.cwd.clone(),
+                            title: format!("session {}", session_id),
+                            session_name: None,
+                            model: None,
+                            tokens_used: None,
+                            nickname: Some("shell".to_string()),
+                            role: None,
+                            agent_path: None,
+                            created_at_ms: (*started_at * 1000.0) as i64,
+                            reasoning_effort: None,
+                            parent_id: Some(thread.id.clone()),
+                            kind: "spawn".to_string(),
+                            depth: thread.depth + 1,
+                            origin: "codex".to_string(),
+                        });
+                        states.insert(
+                            spawn_id,
+                            AgentRowState {
+                                phase: "run".to_string(),
+                                phase_at: *started_at,
+                                activity: "running".to_string(),
+                                ..AgentRowState::default()
+                            },
+                        );
+                    }
                 }
             }
             threads.extend(codex_threads);
@@ -268,31 +270,33 @@ impl Dashboard {
             states.extend(agy_states);
         }
 
-        let claude_pids: std::collections::HashSet<i64> = threads
-            .iter()
-            .filter(|t| t.origin == "claude" && t.kind == "main" && t.pid > 0)
-            .map(|t| t.pid)
-            .collect();
-        let agy_pids: std::collections::HashSet<i64> = threads
-            .iter()
-            .filter(|t| t.origin == "antigravity" && t.kind == "main" && t.pid > 0)
-            .map(|t| t.pid)
-            .collect();
-        if !claude_pids.is_empty() || !agy_pids.is_empty() {
-            let live_shells = crate::shell::discover_child_shells(&claude_pids, &agy_pids);
-            let mut tracked_claude_bash: HashMap<String, Vec<String>> = HashMap::new();
-            for (session_id, tracker) in &self.claude_trackers {
-                let cmds: Vec<String> = tracker
-                    .agents
-                    .values()
-                    .filter(|info| info.done_at.is_none() && info.subagent_type.as_deref() == Some("bash"))
-                    .filter_map(|info| info.command.clone().or_else(|| info.description.clone()))
-                    .collect();
-                if !cmds.is_empty() {
-                    tracked_claude_bash.insert(session_id.clone(), cmds);
+        if self.args.shells == "on" {
+            let claude_pids: std::collections::HashSet<i64> = threads
+                .iter()
+                .filter(|t| t.origin == "claude" && t.kind == "main" && t.pid > 0)
+                .map(|t| t.pid)
+                .collect();
+            let agy_pids: std::collections::HashSet<i64> = threads
+                .iter()
+                .filter(|t| t.origin == "antigravity" && t.kind == "main" && t.pid > 0)
+                .map(|t| t.pid)
+                .collect();
+            if !claude_pids.is_empty() || !agy_pids.is_empty() {
+                let live_shells = crate::shell::discover_child_shells(&claude_pids, &agy_pids);
+                let mut tracked_claude_bash: HashMap<String, Vec<String>> = HashMap::new();
+                for (session_id, tracker) in &self.claude_trackers {
+                    let cmds: Vec<String> = tracker
+                        .agents
+                        .values()
+                        .filter(|info| info.done_at.is_none() && info.subagent_type.as_deref() == Some("bash"))
+                        .filter_map(|info| info.command.clone().or_else(|| info.description.clone()))
+                        .collect();
+                    if !cmds.is_empty() {
+                        tracked_claude_bash.insert(session_id.clone(), cmds);
+                    }
                 }
+                attach_live_shells(&mut threads, &mut states, &live_shells, &tracked_claude_bash, now_secs());
             }
-            attach_live_shells(&mut threads, &mut states, &live_shells, &tracked_claude_bash, now_secs());
         }
 
         self.error = if errors.is_empty() {
@@ -405,6 +409,9 @@ impl Dashboard {
                 // must survive the session going busy again.
                 let done_at = claude_child_done_at(info, status, phase_at, process_started_at);
                 info.done_at = done_at;
+                if self.args.shells != "on" && info.subagent_type.as_deref() == Some("bash") {
+                    continue;
+                }
                 let spawn_id = format!("{}:{}", session_id, tool_id);
                 let spawn_thread = Thread {
                     id: spawn_id.clone(),
@@ -2082,7 +2089,12 @@ mod tests {
             .unwrap();
         };
         let home_arg = home.to_str().unwrap().to_string();
-        let mut dashboard = Dashboard::new(parse_args(&["--codex", "off", "--claude-home", &home_arg]));
+        let mut hidden_dashboard = Dashboard::new(parse_args(&["--codex", "off", "--claude-home", &home_arg]));
+        write_session("shell", 1_767_225_660_000);
+        // Shell child rows are hidden by default (--shells off).
+        assert!(!hidden_dashboard.snapshot_claude().1.contains_key("sess-1:sh-1"));
+
+        let mut dashboard = Dashboard::new(parse_args(&["--codex", "off", "--shells", "on", "--claude-home", &home_arg]));
         let child_phase = |dashboard: &mut Dashboard| dashboard.snapshot_claude().1["sess-1:sh-1"].phase.clone();
 
         write_session("shell", 1_767_225_660_000);

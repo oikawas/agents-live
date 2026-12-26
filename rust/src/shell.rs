@@ -65,7 +65,17 @@ fn is_ignored_helper(args: &str) -> bool {
         return true;
     }
     // Never show our own statusLine hook invocation.
-    args.contains("agents-live") && args.contains("statusline")
+    if args.contains("agents-live") && args.contains("statusline") {
+        return true;
+    }
+    // Ignore internal git fsmonitor daemon wrappers (e.g. Claude Code's
+    // `sh -c 'exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; ... git ... fsmonitor--daemon run'`).
+    if args.contains("fsmonitor--daemon")
+        || (args.contains("exec 3<&0;") && args.contains("watcher=$!") && args.contains("stopper=$!"))
+    {
+        return true;
+    }
+    false
 }
 
 /// Strip leading `cd <dir> && ` so the actual command is visible first in
@@ -337,10 +347,23 @@ mod tests {
             Some(("zsh".to_string(), "make test".to_string())),
             extract_claude_shell("/bin/zsh -c make test")
         );
-        // Non-shell helpers and statusline hook are ignored.
+        // Non-shell helpers, statusline hook, and internal fsmonitor watchers are ignored.
         assert_eq!(None, extract_claude_shell("caffeinate -i -t 300"));
         assert_eq!(None, extract_claude_shell("/opt/bin/rust-analyzer"));
         assert_eq!(None, extract_claude_shell("/bin/sh -c /opt/bin/agents-live statusline ''"));
+        assert_eq!(
+            None,
+            extract_claude_shell(
+                "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /opt/homebrew/bin/git -c gc.auto=0 fsmonitor--daemon run"
+            )
+        );
+        // Even if `ps` truncates long args before `fsmonitor--daemon`, the wrapper signature is still ignored.
+        assert_eq!(
+            None,
+            extract_claude_shell(
+                "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher"
+            )
+        );
     }
 
     #[test]

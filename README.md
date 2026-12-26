@@ -130,6 +130,7 @@ When every visible session is idle and every subagent has finished, the top line
 | `--process PID` | Show only one Codex PID | |
 | `--hide-done` | Hide finished subagents (alias `--hide-done-children`) | |
 | `--show-guardians` | Include Codex's internal guardian threads | |
+| `--shells on\|off` | Show shell/command child rows (`bash`, `zsh`, Codex command sessions, etc.) | `off` |
 | `--group-order codex-first\|claude-first` | Whether Codex or Claude groups come first. Antigravity always comes last | `codex-first` |
 | `--group-sort created\|session-name` | Order of PID groups within each source | `created` |
 | `--compact-groups on\|off` | Omit the blank line between groups | `on` |

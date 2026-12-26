@@ -4,6 +4,17 @@ English | [日本語](CHANGELOG.ja.md)
 
 User-facing changes, by version. Run `agents-live --version` to see which version you have.
 
+## 0.7.0 (2026-12-26)
+
+### Changed
+
+- Shell and command child rows (`ps`-discovered shells under Claude Code and Antigravity, Claude background `Bash` rows, and Codex `command_sessions`) are now hidden by default so only AI subagents are shown. Pass `--shells on` to include them.
+
+### Fixed
+
+- Even with `--shells on`, Claude Code's internal `git fsmonitor--daemon` watcher wrapper (`sh -c 'exec 3<&0; "$@" & watcher=$!; ...'`) is now ignored as an internal helper instead of appearing as a `RUN` child row.
+- Added Anthropic standard-tier rates for `claude-opus-5-6` ($4.00 input / $0.20 cache read / $20.00 output per 1M tokens) and `claude-sonnet-5-6` ($2.00 input / $0.10 cache read / $10.00 output per 1M tokens).
+
 ## 0.6.1 (2026-12-20)
 
 ### Added
