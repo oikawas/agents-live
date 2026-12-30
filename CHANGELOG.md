@@ -4,6 +4,13 @@ English | [日本語](CHANGELOG.ja.md)
 
 User-facing changes, by version. Run `agents-live --version` to see which version you have.
 
+## 0.7.1 (2026-12-30)
+
+### Fixed
+
+- Antigravity's `Weekly` and `5h` summary figures now read only the Gemini buckets (`gemini-weekly` and `gemini-5h`) so third-party (`3p`) quota usage does not mask Gemini's remaining limits.
+- Stale Antigravity statusline cache entries whose weekly `reset_time` has already passed are now treated as expired (`Weekly --` / `5h --`) instead of showing last week's percentage and a >7-day elapsed reset time.
+
 ## 0.7.0 (2026-12-26)
 
 ### Changed

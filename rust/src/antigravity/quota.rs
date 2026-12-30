@@ -93,15 +93,15 @@ pub struct QuotaSample {
     pub five_hour: Option<LimitSample>,
 }
 
-/// The tightest bucket whose name ends with `suffix` ("-weekly", "-5h"):
-/// least remaining, then soonest reset. Gemini and third-party models (and
-/// some single models) have buckets of their own; the one closest to running
-/// out is the one that stops work.
-fn tightest(quota: &Value, suffix: &str) -> Option<LimitSample> {
+/// The tightest Gemini bucket whose name starts with `gemini-` and ends with
+/// `suffix` ("-weekly", "-5h"): least remaining, then soonest reset.
+/// Third-party (`3p-*`) buckets are excluded so Claude/GPT usage in
+/// Antigravity does not mask Gemini's remaining quota.
+fn gemini_bucket(quota: &Value, suffix: &str) -> Option<LimitSample> {
     let buckets = quota.as_object()?;
     buckets
         .iter()
-        .filter(|(name, _)| name.ends_with(suffix))
+        .filter(|(name, _)| name.starts_with("gemini-") && name.ends_with(suffix))
         .filter_map(|(_, bucket)| {
             let remaining = bucket.get("remaining_fraction")?.as_f64()?;
             let resets_at = bucket
@@ -123,6 +123,10 @@ fn tightest(quota: &Value, suffix: &str) -> Option<LimitSample> {
 /// The freshest cached quota of any conversation: the limits belong to the
 /// account, not to one conversation.
 pub fn latest_quota(home: &Path) -> Option<QuotaSample> {
+    latest_quota_at(home, now_secs())
+}
+
+fn latest_quota_at(home: &Path, now: f64) -> Option<QuotaSample> {
     let entries = std::fs::read_dir(home.join(ANTIGRAVITY_STATUSLINE_CACHE_DIRNAME)).ok()?;
     let mut best: Option<(f64, Value)> = None;
     for entry in entries.filter_map(|e| e.ok()) {
@@ -144,11 +148,18 @@ pub fn latest_quota(home: &Path) -> Option<QuotaSample> {
     }
     let (captured_at, data) = best?;
     let quota = data.get("quota")?;
-    Some(QuotaSample {
-        captured_at,
-        weekly: tightest(quota, "-weekly"),
-        five_hour: tightest(quota, "-5h"),
-    })
+    let weekly_raw = gemini_bucket(quota, "-weekly");
+    let weekly_expired = weekly_raw.and_then(|w| w.resets_at).is_some_and(|r| r <= now);
+    let weekly = if weekly_expired { None } else { weekly_raw };
+    let five_hour_raw = gemini_bucket(quota, "-5h");
+    // If the weekly window in this cache entry has already expired, the hook
+    // has not updated for a full cycle; do not pretend 5h is freshly 100%.
+    let five_hour = if weekly_expired && five_hour_raw.and_then(|f| f.resets_at).is_some_and(|r| r <= now) {
+        None
+    } else {
+        five_hour_raw
+    };
+    Some(QuotaSample { captured_at, weekly, five_hour })
 }
 
 #[cfg(test)]
@@ -156,13 +167,13 @@ mod tests {
     use super::*;
 
     const PAYLOAD: &str = r#"{"product":"antigravity","conversation_id":"conv-1","agent_state":"working",
-        "quota":{"3p-5h":{"remaining_fraction":1,"reset_time":"2026-11-23T06:39:05Z"},
-                 "3p-weekly":{"remaining_fraction":1,"reset_time":"2026-11-30T01:39:05Z"},
+        "quota":{"3p-5h":{"remaining_fraction":0,"reset_time":"2026-11-23T06:39:05Z"},
+                 "3p-weekly":{"remaining_fraction":0.5,"reset_time":"2026-11-30T01:39:05Z"},
                  "gemini-5h":{"remaining_fraction":0.75,"reset_time":"2026-11-23T03:30:38Z"},
                  "gemini-weekly":{"remaining_fraction":0.9,"reset_time":"2026-11-29T22:30:38Z"}}}"#;
 
     #[test]
-    fn caches_the_quota_and_reads_back_the_tightest_bucket() {
+    fn caches_the_quota_and_reads_back_gemini_buckets_ignoring_3p() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         assert_eq!(None, latest_quota(home));
@@ -170,12 +181,19 @@ mod tests {
         let payload: Value = serde_json::from_str(PAYLOAD).unwrap();
         assert!(is_antigravity_payload(&payload));
         cache_quota(home, &payload);
-        let sample = latest_quota(home).unwrap();
+        let before_reset = crate::model::parse_timestamp(Some("2026-11-23T02:00:00Z")).unwrap();
+        let sample = latest_quota_at(home, before_reset).unwrap();
         let weekly = sample.weekly.unwrap();
         assert!((weekly.used_percent - 10.0).abs() < 1e-6, "{:?}", weekly);
         assert_eq!(crate::model::parse_timestamp(Some("2026-11-29T22:30:38Z")), weekly.resets_at);
         let five_hour = sample.five_hour.unwrap();
         assert!((five_hour.used_percent - 25.0).abs() < 1e-6, "{:?}", five_hour);
+
+        // Once the cached weekly reset time has passed, stale weekly and 5h readings expire.
+        let after_weekly_reset = crate::model::parse_timestamp(Some("2026-12-01T00:00:00Z")).unwrap();
+        let stale = latest_quota_at(home, after_weekly_reset).unwrap();
+        assert_eq!(None, stale.weekly);
+        assert_eq!(None, stale.five_hour);
     }
 
     #[test]
@@ -188,13 +206,14 @@ mod tests {
         assert_eq!(None, latest_quota(home));
 
         let quota = serde_json::json!({
-            "epoch-weekly":{"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
-            "a-weekly":{"remaining_fraction":1,"reset_time":"2026-11-30T01:00:00Z"},
-            "b-weekly":{"remaining_fraction":1,"reset_time":"2026-11-29T01:00:00Z"}
+            "3p-weekly":{"remaining_fraction":0.2,"reset_time":"2026-11-28T01:00:00Z"},
+            "gemini-epoch-weekly":{"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+            "gemini-a-weekly":{"remaining_fraction":1,"reset_time":"2026-11-30T01:00:00Z"},
+            "gemini-b-weekly":{"remaining_fraction":1,"reset_time":"2026-11-29T01:00:00Z"}
         });
-        let weekly = tightest(&quota, "-weekly").unwrap();
+        let weekly = gemini_bucket(&quota, "-weekly").unwrap();
         assert_eq!(0.0, weekly.used_percent);
         assert_eq!(crate::model::parse_timestamp(Some("2026-11-29T01:00:00Z")), weekly.resets_at);
-        assert_eq!(None, tightest(&quota, "-5h"));
+        assert_eq!(None, gemini_bucket(&quota, "-5h"));
     }
 }

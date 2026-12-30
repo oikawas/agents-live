@@ -445,7 +445,7 @@ mod tests {
     fn an_antigravity_payload_is_cached_under_the_antigravity_home() {
         let (claude, agy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let payload = r#"{"product":"antigravity","session_id":"conv-1","conversation_id":"conv-1",
-            "quota":{"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2026-11-29T22:30:38Z"}}}"#;
+            "quota":{"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2099-11-29T22:30:38Z"}}}"#;
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(0, run_hook(claude.path(), agy.path(), "", payload.as_bytes(), &mut out, &mut err));
         assert!(!claude.path().join(CLAUDE_STATUSLINE_CACHE_DIRNAME).exists());

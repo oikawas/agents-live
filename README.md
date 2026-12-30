@@ -87,7 +87,7 @@ CLAUDE  Weekly 94%  5h 88%  1.2B $512   1 running · 1 subagents · 1 processes
 
 Each source's figures are computed separately and never combined.
 
-Antigravity's `Weekly` and `5h` show whichever of its buckets (Gemini, other models (`3p`), and so on) has the least left. Showing them needs the setup described below.
+Antigravity's `Weekly` and `5h` show the Gemini quota buckets (`gemini-weekly` and `gemini-5h`), ignoring third-party (`3p`) buckets. Showing them needs the setup described below.
 
 When the remaining weekly limit is 95% or more, the summary line turns green to signal that the limit has just reset. Below 5%, the figure alone is highlighted in red.
 
